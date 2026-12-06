@@ -14,11 +14,13 @@ export interface LightSourceScreen {
 
 const DEFAULT_LIGHT_TEX_KEY = 'eight_daynight_lightmap';
 const LIGHTMAP_SCALE = 0.25; // Low-res smooth screen-space lightmap (~1/16th pixel cost, blazing on mobile!)
+const LIGHTMAP_REFRESH_INTERVAL_MS = 60; // ~16.6 Hz smooth ambient/flicker lightmap GPU upload rate
 
 /**
  * Efficient renderer-agnostic day/night lighting system (works identically in WebGL & Canvas).
- * Paints a quarter-resolution screen-space ambient overlay and punches soft radial cutouts
- * around active campfires, furnaces, magical lights, and a gentle readability halo around the player.
+ * - Daytime / overcast / seasonal ambient tints use a zero-upload solid Rectangle overlay.
+ * - Night / fog with localized radial light cutouts paints a quarter-resolution lightmap
+ *   throttled to ~16 Hz to eliminate per-frame WebGL texImage2D stalls.
  */
 export class DayNightRenderer {
   private readonly scene: Phaser.Scene;
@@ -27,8 +29,14 @@ export class DayNightRenderer {
   private ctx: CanvasRenderingContext2D;
   private texture: Phaser.Textures.CanvasTexture;
   private overlay: Phaser.GameObjects.Image;
+  private solidOverlay: Phaser.GameObjects.Rectangle;
   private viewW = 1;
   private viewH = 1;
+  private lastRefreshMs = -1000;
+  private lastAlpha = -1;
+  private lastColorKey = -1;
+  private lastLightCount = -1;
+  private forceNextRefresh = true;
 
   constructor(scene: Phaser.Scene, textureKey = DEFAULT_LIGHT_TEX_KEY) {
     this.scene = scene;
@@ -51,10 +59,19 @@ export class DayNightRenderer {
 
     this.overlay = scene.add
       .image(0, 0, this.textureKey)
-      .setOrigin(0, 0)
+      .setOrigin(0.5, 0.5)
       .setScrollFactor(0)
       .setDepth(900000)
-      .setDisplaySize(this.viewW, this.viewH);
+      .setDisplaySize(this.viewW, this.viewH)
+      .setVisible(false);
+
+    // Zero-upload solid ambient overlay used whenever no radial light cutouts are needed
+    this.solidOverlay = scene.add
+      .rectangle(this.viewW * 0.5, this.viewH * 0.5, this.viewW, this.viewH, 0x000000, 0)
+      .setOrigin(0.5, 0.5)
+      .setScrollFactor(0)
+      .setDepth(900000)
+      .setVisible(false);
   }
 
   public resize(width: number, height: number): void {
@@ -68,6 +85,12 @@ export class DayNightRenderer {
       this.texture.setSize(lw, lh);
     }
     this.overlay.setDisplaySize(this.viewW, this.viewH);
+    this.solidOverlay.setSize(this.viewW, this.viewH);
+    this.forceNextRefresh = true;
+  }
+
+  public invalidate(): void {
+    this.forceNextRefresh = true;
   }
 
   /**
@@ -80,16 +103,6 @@ export class DayNightRenderer {
     weather?: WeatherAtmosphere | null,
     season?: SeasonSnapshot | null
   ): void {
-    // Keep camera zoom inverse-neutral on fixed screen overlay
-    const z = camera.zoom || 1;
-    const invZ = 1 / z;
-    const halfW = this.viewW * 0.5;
-    const halfH = this.viewH * 0.5;
-    this.overlay
-      .setOrigin(0.5, 0.5)
-      .setPosition(halfW, halfH)
-      .setDisplaySize(this.viewW * invZ + 4, this.viewH * invZ + 4);
-
     const cloud = weather ? weather.cloudiness : 0;
     const fog = weather ? weather.fogIntensity : 0;
     const flash = weather ? weather.lightningFlash : 0;
@@ -140,10 +153,72 @@ export class DayNightRenderer {
     }
 
     if (alpha < 0.006 && flash < 0.03 && fog < 0.04 && lights.length === 0) {
-      this.overlay.setVisible(false);
+      if (this.overlay.visible) this.overlay.setVisible(false);
+      if (this.solidOverlay.visible) this.solidOverlay.setVisible(false);
       return;
     }
-    this.overlay.setVisible(true);
+
+    // Keep camera zoom inverse-neutral on fixed screen overlay
+    const z = camera.zoom || 1;
+    const invZ = 1 / z;
+    const halfW = this.viewW * 0.5;
+    const halfH = this.viewH * 0.5;
+    const dispW = this.viewW * invZ + 4;
+    const dispH = this.viewH * invZ + 4;
+
+    const cutoutStrength = Math.max(sample.darkness, fog * 0.85);
+    const needsCutouts = cutoutStrength > 0.08 && lights.length > 0;
+
+    // Fast path: solid flat tint rectangle (ZERO 2D canvas draws, ZERO texImage2D GPU uploads!)
+    if (!needsCutouts) {
+      if (this.overlay.visible) this.overlay.setVisible(false);
+      let outR = r;
+      let outG = g;
+      let outB = b;
+      let outA = alpha;
+      if (flash > 0.03) {
+        const fa = flash * 0.42;
+        const tot = outA + fa * (1 - outA);
+        if (tot > 0.001) {
+          const wFlash = fa / tot;
+          outR = Math.round(outR * (1 - wFlash) + 218 * wFlash);
+          outG = Math.round(outG * (1 - wFlash) + 236 * wFlash);
+          outB = Math.round(outB * (1 - wFlash) + 255 * wFlash);
+          outA = tot;
+        }
+      }
+      const hex = ((outR & 255) << 16) | ((outG & 255) << 8) | (outB & 255);
+      this.solidOverlay
+        .setPosition(halfW, halfH)
+        .setDisplaySize(dispW, dispH)
+        .setFillStyle(hex, outA)
+        .setVisible(outA >= 0.005);
+      return;
+    }
+
+    if (this.solidOverlay.visible) this.solidOverlay.setVisible(false);
+    this.overlay
+      .setPosition(halfW, halfH)
+      .setDisplaySize(dispW, dispH)
+      .setVisible(true);
+
+    const nowMs = performance.now();
+    const colorKey = ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
+    const bigChange =
+      this.forceNextRefresh ||
+      flash > 0.03 ||
+      lights.length !== this.lastLightCount ||
+      Math.abs(alpha - this.lastAlpha) > 0.015 ||
+      colorKey !== this.lastColorKey;
+
+    if (!bigChange && nowMs - this.lastRefreshMs < LIGHTMAP_REFRESH_INTERVAL_MS) {
+      return;
+    }
+    this.forceNextRefresh = false;
+    this.lastRefreshMs = nowMs;
+    this.lastAlpha = alpha;
+    this.lastColorKey = colorKey;
+    this.lastLightCount = lights.length;
 
     const w = this.canvas.width;
     const h = this.canvas.height;
@@ -162,46 +237,43 @@ export class DayNightRenderer {
     }
 
     // 2. Punch smooth light halos out of darkness / fog around campfires, furnaces & player
-    const cutoutStrength = Math.max(sample.darkness, fog * 0.85);
-    if (cutoutStrength > 0.08 && lights.length > 0) {
-      ctx.globalCompositeOperation = 'destination-out';
-      for (let i = 0; i < lights.length; i++) {
-        const l = lights[i];
-        const lx = l.screenX * LIGHTMAP_SCALE;
-        const ly = l.screenY * LIGHTMAP_SCALE;
-        const lr = Math.max(4, l.radiusPx * LIGHTMAP_SCALE);
-        if (lx + lr < 0 || ly + lr < 0 || lx - lr > w || ly - lr > h) continue;
+    ctx.globalCompositeOperation = 'destination-out';
+    for (let i = 0; i < lights.length; i++) {
+      const l = lights[i];
+      const lx = l.screenX * LIGHTMAP_SCALE;
+      const ly = l.screenY * LIGHTMAP_SCALE;
+      const lr = Math.max(4, l.radiusPx * LIGHTMAP_SCALE);
+      if (lx + lr < 0 || ly + lr < 0 || lx - lr > w || ly - lr > h) continue;
 
-        const gGrad = ctx.createRadialGradient(lx, ly, lr * 0.06, lx, ly, lr);
-        const punch = Math.min(0.94, l.strength * (0.35 + cutoutStrength * 0.65));
-        gGrad.addColorStop(0, `rgba(0, 0, 0, ${punch.toFixed(3)})`);
-        gGrad.addColorStop(0.5, `rgba(0, 0, 0, ${(punch * 0.48).toFixed(3)})`);
-        gGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-        ctx.fillStyle = gGrad;
-        ctx.beginPath();
-        ctx.arc(lx, ly, lr, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.globalCompositeOperation = 'source-over';
-      for (let i = 0; i < lights.length; i++) {
-        const l = lights[i];
-        if (!l.colorRgb) continue;
-        const lx = l.screenX * LIGHTMAP_SCALE;
-        const ly = l.screenY * LIGHTMAP_SCALE;
-        const lr = Math.max(4, l.radiusPx * LIGHTMAP_SCALE * 0.9);
-        if (lx + lr < 0 || ly + lr < 0 || lx - lr > w || ly - lr > h) continue;
+      const gGrad = ctx.createRadialGradient(lx, ly, lr * 0.06, lx, ly, lr);
+      const punch = Math.min(0.94, l.strength * (0.35 + cutoutStrength * 0.65));
+      gGrad.addColorStop(0, `rgba(0, 0, 0, ${punch.toFixed(3)})`);
+      gGrad.addColorStop(0.5, `rgba(0, 0, 0, ${(punch * 0.48).toFixed(3)})`);
+      gGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = gGrad;
+      ctx.beginPath();
+      ctx.arc(lx, ly, lr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    for (let i = 0; i < lights.length; i++) {
+      const l = lights[i];
+      if (!l.colorRgb) continue;
+      const lx = l.screenX * LIGHTMAP_SCALE;
+      const ly = l.screenY * LIGHTMAP_SCALE;
+      const lr = Math.max(4, l.radiusPx * LIGHTMAP_SCALE * 0.9);
+      if (lx + lr < 0 || ly + lr < 0 || lx - lr > w || ly - lr > h) continue;
 
-        const [cr, cg, cb] = l.colorRgb;
-        const cGrad = ctx.createRadialGradient(lx, ly, lr * 0.05, lx, ly, lr);
-        const tintAlpha = Math.min(0.28, l.strength * cutoutStrength * 0.34);
-        cGrad.addColorStop(0, `rgba(${cr}, ${cg}, ${cb}, ${tintAlpha.toFixed(3)})`);
-        cGrad.addColorStop(0.55, `rgba(${cr}, ${cg}, ${cb}, ${(tintAlpha * 0.35).toFixed(3)})`);
-        cGrad.addColorStop(1, `rgba(${cr}, ${cg}, ${cb}, 0)`);
-        ctx.fillStyle = cGrad;
-        ctx.beginPath();
-        ctx.arc(lx, ly, lr, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      const [cr, cg, cb] = l.colorRgb;
+      const cGrad = ctx.createRadialGradient(lx, ly, lr * 0.05, lx, ly, lr);
+      const tintAlpha = Math.min(0.28, l.strength * cutoutStrength * 0.34);
+      cGrad.addColorStop(0, `rgba(${cr}, ${cg}, ${cb}, ${tintAlpha.toFixed(3)})`);
+      cGrad.addColorStop(0.55, `rgba(${cr}, ${cg}, ${cb}, ${(tintAlpha * 0.35).toFixed(3)})`);
+      cGrad.addColorStop(1, `rgba(${cr}, ${cg}, ${cb}, 0)`);
+      ctx.fillStyle = cGrad;
+      ctx.beginPath();
+      ctx.arc(lx, ly, lr, 0, Math.PI * 2);
+      ctx.fill();
     }
 
     this.texture.refresh();
@@ -209,6 +281,7 @@ export class DayNightRenderer {
 
   public destroy(): void {
     this.overlay.destroy();
+    this.solidOverlay.destroy();
     if (this.scene.textures.exists(this.textureKey)) {
       this.scene.textures.remove(this.textureKey);
     }

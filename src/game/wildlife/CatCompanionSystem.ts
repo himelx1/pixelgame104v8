@@ -378,13 +378,18 @@ export class CatCompanionSystem {
     if (this.hidden) return;
     const sp = tileToScreen(this.tx, this.ty, this.elevTier);
     const bounce = this.happyTimer > 0 ? Math.abs(Math.sin(this.animTimer * 9)) * 3 : 0;
+    const nextDepth = computeGroundDepth(this.tx, this.ty, 0.22);
     this.sprite
       .setPosition(Math.round(sp.x), Math.round(sp.y - bounce))
-      .setFlipX(!this.facingRight)
-      .setDepth(computeGroundDepth(this.tx, this.ty, 0.22));
-    this.shadow
-      .setPosition(Math.round(sp.x), Math.round(sp.y + 1))
-      .setDepth(-50000 + computeGroundDepth(this.tx, this.ty) * 0.01);
+      .setFlipX(!this.facingRight);
+    if (Math.abs(this.sprite.depth - nextDepth) > 0.08) {
+      this.sprite.setDepth(nextDepth);
+    }
+    const nextShDepth = -50000 + computeGroundDepth(this.tx, this.ty) * 0.01;
+    this.shadow.setPosition(Math.round(sp.x), Math.round(sp.y + 1));
+    if (Math.abs(this.shadow.depth - nextShDepth) > 0.08) {
+      this.shadow.setDepth(nextShDepth);
+    }
   }
 
   private updateHearts(dtSec: number): void {

@@ -727,11 +727,14 @@ export function stepAnimalAI(
   const spPos = tileToScreen(a.tx, a.ty, a.elevTier - (inWater ? 0.22 : 0));
   const babyScale = a.ageStage === 'baby' ? 0.68 : 1.0;
 
-  a.sprite
-    .setPosition(Math.round(spPos.x), Math.round(spPos.y - a.flyLiftPx + (inWater ? 3 : 0)))
-    .setFlipX(!a.facingRight)
-    .setScale(babyScale)
-    .setDepth(computeGroundDepth(a.tx, a.ty, isAirborne ? 1.5 : 0.14));
+  const nextDepth = computeGroundDepth(a.tx, a.ty, isAirborne ? 1.5 : 0.14);
+  a.sprite.setPosition(
+    Math.round(spPos.x),
+    Math.round(spPos.y - a.flyLiftPx + (inWater ? 3 : 0))
+  );
+  if (a.sprite.flipX !== !a.facingRight) a.sprite.setFlipX(!a.facingRight);
+  if (a.sprite.scaleX !== babyScale) a.sprite.setScale(babyScale);
+  if (Math.abs(a.sprite.depth - nextDepth) > 0.08) a.sprite.setDepth(nextDepth);
 
   const baseShadow =
     sp.sizeCategory === 'large'
@@ -741,9 +744,11 @@ export function stepAnimalAI(
         : sp.sizeCategory === 'small'
           ? 0.65
           : 0.45;
+  const shScale = baseShadow * babyScale;
+  const shDepth = -50000 + computeGroundDepth(a.tx, a.ty) * 0.01;
   a.shadow
     .setPosition(Math.round(spPos.x), Math.round(spPos.y + 1))
-    .setScale(baseShadow * babyScale)
-    .setAlpha(inWater ? 0.16 : Math.max(0.14, 0.36 - a.flyLiftPx * 0.008))
-    .setDepth(-50000 + computeGroundDepth(a.tx, a.ty) * 0.01);
+    .setAlpha(inWater ? 0.16 : Math.max(0.14, 0.36 - a.flyLiftPx * 0.008));
+  if (a.shadow.scaleX !== shScale) a.shadow.setScale(shScale);
+  if (Math.abs(a.shadow.depth - shDepth) > 0.08) a.shadow.setDepth(shDepth);
 }

@@ -50,6 +50,7 @@ interface WaterShimmer {
   lifetime: number;
   baseScale: number;
   maxAlpha: number;
+  lastTexKey: string;
 }
 
 const PRECIP_POOL = 84;
@@ -147,6 +148,7 @@ export class EnvironmentAnimationManager {
         lifetime: 1.2,
         baseScale: 0.9,
         maxAlpha: 0.55,
+        lastTexKey: 'fx_water_streak',
       });
     }
   }
@@ -177,9 +179,9 @@ export class EnvironmentAnimationManager {
     const viewMinY = view.y - 96;
     const viewMaxY = view.bottom + 96;
 
-    // 1. Wind-reactive swaying vegetation (~30 Hz for smoothness + efficiency)
+    // 1. Wind-reactive swaying vegetation (~18 Hz for crisp motion + minimal CPU cost)
     this.swayAccumulator += clampedDt;
-    if (this.swayAccumulator >= 0.032) {
+    if (this.swayAccumulator >= 0.055) {
       this.swayAccumulator = 0;
       this.updateSwayingFlora(
         viewMinX,
@@ -237,8 +239,12 @@ export class EnvironmentAnimationManager {
     const ampScale = 0.42 + windSpeed * 1.45;
 
     for (const chunk of this.chunkRenderer.getLoadedChunksIterable()) {
-      for (let i = 0; i < chunk.swayProps.length; i++) {
-        const entry = chunk.swayProps[i];
+      if (!chunk.inView) continue;
+      const b = chunk.bounds;
+      if (b.right < minX || b.left > maxX || b.bottom < minY || b.top > maxY) continue;
+      const list = chunk.swayProps;
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i];
         const sp = entry.sprite;
         if (!sp.visible || !sp.active) continue;
         if (sp.x < minX || sp.x > maxX || sp.y < minY || sp.y > maxY) continue;
@@ -247,7 +253,10 @@ export class EnvironmentAnimationManager {
           Math.sin(t * speedScale + entry.phase + sp.x * 0.015) *
           entry.swayAmount *
           ampScale;
-        sp.setRotation(entry.baseRot + leanBias + gust);
+        const nextRot = entry.baseRot + leanBias + gust;
+        if (Math.abs(sp.rotation - nextRot) >= 0.0025) {
+          sp.setRotation(nextRot);
+        }
       }
     }
   }
@@ -358,6 +367,7 @@ export class EnvironmentAnimationManager {
     maxY: number
   ): void {
     for (const chunk of this.chunkRenderer.getLoadedChunksIterable()) {
+      if (!chunk.inView || chunk.waterfalls.length === 0) continue;
       for (let i = 0; i < chunk.waterfalls.length; i++) {
         const wf = chunk.waterfalls[i];
         const sp = tileToScreen(wf.tileX, wf.tileY, wf.elevTier);
@@ -403,16 +413,33 @@ export class EnvironmentAnimationManager {
 
       if (s.kind === 'ripple' && hasRipples) {
         const f = t < 0.34 ? 0 : t < 0.68 ? 1 : 2;
-        s.sprite.setTexture(`fx_water_ripple_${f}`).setScale(s.baseScale * (0.85 + t * 0.25));
+        const nextKey = f === 0 ? 'fx_water_ripple_0' : f === 1 ? 'fx_water_ripple_1' : 'fx_water_ripple_2';
+        if (nextKey !== s.lastTexKey) {
+          s.lastTexKey = nextKey;
+          s.sprite.setTexture(nextKey);
+        }
+        s.sprite.setScale(s.baseScale * (0.85 + t * 0.25));
       } else if (s.kind === 'shore_foam' && hasFoam) {
         const f = (sharedFrame3 + (i % 3)) % 3;
-        s.sprite.setTexture(`fx_shore_foam_${f}`);
+        const nextKey = f === 0 ? 'fx_shore_foam_0' : f === 1 ? 'fx_shore_foam_1' : 'fx_shore_foam_2';
+        if (nextKey !== s.lastTexKey) {
+          s.lastTexKey = nextKey;
+          s.sprite.setTexture(nextKey);
+        }
       } else if (s.kind === 'glint' && hasGlint) {
         const f = (sharedFrame2 + (i & 1)) & 1;
-        s.sprite.setTexture(`fx_water_glint_${f}`);
+        const nextKey = f === 0 ? 'fx_water_glint_0' : 'fx_water_glint_1';
+        if (nextKey !== s.lastTexKey) {
+          s.lastTexKey = nextKey;
+          s.sprite.setTexture(nextKey);
+        }
       } else if (s.kind === 'river_chevron' && hasChevron) {
         const f = (sharedFrame2 + (i & 1)) & 1;
-        s.sprite.setTexture(`fx_river_chevron_${f}`);
+        const nextKey = f === 0 ? 'fx_river_chevron_0' : 'fx_river_chevron_1';
+        if (nextKey !== s.lastTexKey) {
+          s.lastTexKey = nextKey;
+          s.sprite.setTexture(nextKey);
+        }
       }
 
       s.sprite.setPosition(Math.round(s.wx), Math.round(s.wy)).setAlpha(alpha);
@@ -420,13 +447,13 @@ export class EnvironmentAnimationManager {
 
     this.waterSpawnCooldown -= dtSec;
     if (this.waterSpawnCooldown > 0) return;
-    this.waterSpawnCooldown = 0.04;
+    this.waterSpawnCooldown = 0.045;
 
-    // Allocation-free refresh of loaded chunk list
+    // Allocation-free refresh of visible loaded chunks only
     const loaded = this.loadedChunkScratch;
     loaded.length = 0;
     for (const c of this.chunkRenderer.getLoadedChunksIterable()) {
-      loaded.push(c);
+      if (c.inView) loaded.push(c);
     }
     if (loaded.length === 0) return;
 
@@ -565,14 +592,19 @@ export class EnvironmentAnimationManager {
       s.lifetime = lifetime;
       s.baseScale = baseScale;
       s.maxAlpha = maxAlpha;
+      if (s.lastTexKey !== texKey) {
+        s.lastTexKey = texKey;
+        s.sprite.setTexture(texKey);
+      }
       s.sprite
-        .setTexture(texKey)
         .setPosition(Math.round(wx), Math.round(wy))
         .setRotation(rot)
         .setScale(baseScale)
-        .setDepth(depth)
         .setAlpha(0)
         .setVisible(true);
+      if (Math.abs(s.sprite.depth - depth) > 0.08) {
+        s.sprite.setDepth(depth);
+      }
       return;
     }
   }

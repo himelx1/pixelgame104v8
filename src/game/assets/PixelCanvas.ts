@@ -261,6 +261,28 @@ export class PixelBuffer {
     }
   }
 
+  private cachedImageData: ImageData | null = null;
+
+  /**
+   * Flush RGBA pixels into an existing same-sized canvas using a cached ImageData wrapper
+   * (zero heap/canvas allocations during chunk streaming and seasonal rebakes).
+   */
+  public writeToCanvas(target: HTMLCanvasElement): HTMLCanvasElement {
+    if (target.width !== this.width) target.width = this.width;
+    if (target.height !== this.height) target.height = this.height;
+    const ctx = target.getContext('2d')!;
+    if (
+      !this.cachedImageData ||
+      this.cachedImageData.width !== this.width ||
+      this.cachedImageData.height !== this.height
+    ) {
+      this.cachedImageData = ctx.createImageData(this.width, this.height);
+    }
+    this.cachedImageData.data.set(this.bytes);
+    ctx.putImageData(this.cachedImageData, 0, 0);
+    return target;
+  }
+
   /**
    * Convert to an offscreen HTMLCanvasElement scaled by an integer nearest-neighbor factor.
    */
@@ -268,10 +290,7 @@ export class PixelBuffer {
     const base = document.createElement('canvas');
     base.width = this.width;
     base.height = this.height;
-    const bCtx = base.getContext('2d')!;
-    const imgData = bCtx.createImageData(this.width, this.height);
-    imgData.data.set(this.bytes);
-    bCtx.putImageData(imgData, 0, 0);
+    this.writeToCanvas(base);
 
     if (scale === 1) return base;
 

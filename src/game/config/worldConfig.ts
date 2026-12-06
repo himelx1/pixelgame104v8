@@ -141,12 +141,19 @@ export const WORLD_CONFIG = {
     autumnPatchFreq: 0.011,
   },
 
-  // Chunk streaming & camera
+  // Chunk streaming & camera (tight isometric diamond streaming + hysteresis)
   STREAMING: {
-    loadBufferChunks: 1,
-    unloadBufferChunks: 2,
-    maxChunkBakesPerFrame: 2,
-    maxCachedPropChunks: 160,
+    loadBufferChunks: 0,
+    unloadBufferChunks: 1,
+    maxChunkBakesPerFrame: 1,
+    maxCachedPropChunks: 120,
+    maxLoadedChunks: 36,
+    preloadPadX: 260,
+    preloadPadTop: 220,
+    preloadPadBottom: 300,
+    unloadPadX: 720,
+    unloadPadTop: 520,
+    unloadPadBottom: 600,
   },
 
   CAMERA: {

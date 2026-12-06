@@ -127,6 +127,7 @@ export default function App() {
   const wasBackgroundPausedRef = useRef<boolean>(wasBackgroundPaused);
   wasBackgroundPausedRef.current = wasBackgroundPaused;
   const worldMetaRef = useRef<{ worldId?: string; worldName?: string }>({});
+  const latestSaveRef = useRef<WorldSaveDataV8 | null>(null);
 
   const attachWorldMeta = useCallback((save: WorldSaveDataV8): WorldSaveDataV8 => {
     const worldId = worldMetaRef.current.worldId ?? save.worldId ?? createWorldId(save.seed);
@@ -501,7 +502,8 @@ export default function App() {
       },
       onSaveRequested: (data, isManual) => {
         const enriched = attachWorldMeta(data);
-        if (!unmounted) {
+        latestSaveRef.current = enriched;
+        if (isManual && !unmounted) {
           setSavedWorld(enriched);
         }
         void saveActiveWorld(enriched).then((ok) => {
@@ -713,7 +715,7 @@ export default function App() {
       onProgress?: TransferProgressCallback
     ): Promise<{ ok: boolean; message: string }> => {
       const liveSnap = hasLoadedWorldRef.current ? sceneRef.current?.buildSaveData() : null;
-      const source = liveSnap ? attachWorldMeta(liveSnap) : savedWorld;
+      const source = liveSnap ? attachWorldMeta(liveSnap) : (latestSaveRef.current ?? savedWorld);
       if (!source) {
         return { ok: false, message: 'No saved world available to export.' };
       }

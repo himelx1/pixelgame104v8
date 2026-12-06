@@ -548,14 +548,19 @@ export async function saveActiveWorld(data: WorldSaveDataV8): Promise<boolean> {
   const db = await openDatabase();
   if (db) {
     try {
-      const existing = await readKey(db, ACTIVE_KEY_V8);
       saved = await new Promise<boolean>((resolve) => {
         const tx = db.transaction(STORE_NAME, 'readwrite');
         const store = tx.objectStore(STORE_NAME);
-        if (existing) {
-          store.put(existing, BACKUP_KEY_V8);
-        }
-        store.put(payload, ACTIVE_KEY_V8);
+        const getReq = store.get(ACTIVE_KEY_V8);
+        getReq.onsuccess = () => {
+          if (getReq.result) {
+            store.put(getReq.result, BACKUP_KEY_V8);
+          }
+          store.put(payload, ACTIVE_KEY_V8);
+        };
+        getReq.onerror = () => {
+          store.put(payload, ACTIVE_KEY_V8);
+        };
         tx.oncomplete = () => resolve(true);
         tx.onerror = () => resolve(false);
         tx.onabort = () => resolve(false);
@@ -565,7 +570,9 @@ export async function saveActiveWorld(data: WorldSaveDataV8): Promise<boolean> {
     }
   }
 
-  if (typeof window !== 'undefined') {
+  // Fallback to synchronous localStorage ONLY if IndexedDB is unavailable or failed,
+  // avoiding main-thread JSON.stringify + localStorage stalls during active gameplay.
+  if (!saved && typeof window !== 'undefined') {
     try {
       const json = JSON.stringify(payload);
       if (json.length < 2_400_000) {

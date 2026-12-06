@@ -86,6 +86,80 @@ export function computeChunkGroundDepth(chunkX: number, chunkY: number): number 
   return -200000 + (chunkX + chunkY) * 64 + chunkX * 0.1;
 }
 
+export interface ChunkScreenBounds {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+const CHUNK_HALF_SCREEN_W = CHUNK_SIZE * TILE_HALF_W; // 1024
+const CHUNK_HALF_SCREEN_H = CHUNK_SIZE * TILE_HALF_H; // 512
+const MAX_ELEV_OFFSET_PX = WORLD_CONFIG.MAX_ELEV_TIER * ELEV_STEP_PX; // 96
+
+/**
+ * Axis-aligned world-space screen bounding box enclosing a 32x32 isometric chunk
+ * (including full 12-tier vertical elevation span and bottom cliff overhang).
+ */
+export function getChunkScreenBounds(cx: number, cy: number): ChunkScreenBounds {
+  const centerX = (cx - cy) * CHUNK_HALF_SCREEN_W;
+  const topBaseY = (cx + cy) * CHUNK_HALF_SCREEN_H;
+  return {
+    left: centerX - CHUNK_HALF_SCREEN_W,
+    right: centerX + CHUNK_HALF_SCREEN_W,
+    top: topBaseY - MAX_ELEV_OFFSET_PX - 16,
+    bottom: topBaseY + CHUNK_HALF_SCREEN_H * 2 + 48,
+  };
+}
+
+/**
+ * Exact Separating-Axis-Theorem (SAT) intersection test between a 45-degree rotated
+ * 2:1 isometric chunk diamond (with elevation margin) and an axis-aligned camera view rect.
+ * Rejects the ~50% empty off-screen corner chunks produced by naive square tile AABBs.
+ */
+export function isChunkInViewRect(
+  cx: number,
+  cy: number,
+  viewLeft: number,
+  viewTop: number,
+  viewRight: number,
+  viewBottom: number,
+  padX = 128,
+  padTop = 152,
+  padBottom = 244
+): boolean {
+  const vl = viewLeft - padX;
+  const vr = viewRight + padX;
+  const vt = viewTop - padTop;
+  const vb = viewBottom + padBottom;
+
+  // Axes 1 & 2: Screen X and Screen Y
+  const centerX = (cx - cy) * CHUNK_HALF_SCREEN_W;
+  if (centerX + CHUNK_HALF_SCREEN_W < vl || centerX - CHUNK_HALF_SCREEN_W > vr) {
+    return false;
+  }
+  const topBaseY = (cx + cy) * CHUNK_HALF_SCREEN_H;
+  if (topBaseY + CHUNK_HALF_SCREEN_H * 2 + 48 < vt || topBaseY - MAX_ELEV_OFFSET_PX - 16 > vb) {
+    return false;
+  }
+
+  // Axes 3 & 4: Isometric tile U (tileX) and V (tileY), expanding vb for elevated tiles
+  const vbElev = vb + MAX_ELEV_OFFSET_PX;
+  const minTx = (vl / TILE_HALF_W + vt / TILE_HALF_H) * 0.5;
+  const maxTx = (vr / TILE_HALF_W + vbElev / TILE_HALF_H) * 0.5;
+  const cMinTx = cx * CHUNK_SIZE;
+  const cMaxTx = cMinTx + CHUNK_SIZE;
+  if (cMaxTx < minTx || cMinTx > maxTx) return false;
+
+  const minTy = (vt / TILE_HALF_H - vr / TILE_HALF_W) * 0.5;
+  const maxTy = (vbElev / TILE_HALF_H - vl / TILE_HALF_W) * 0.5;
+  const cMinTy = cy * CHUNK_SIZE;
+  const cMaxTy = cMinTy + CHUNK_SIZE;
+  if (cMaxTy < minTy || cMinTy > maxTy) return false;
+
+  return true;
+}
+
 /**
  * Compute world-space chunk coordinate bounding box intersecting a camera view rectangle.
  */
@@ -94,31 +168,20 @@ export function getVisibleChunkRange(
   viewTop: number,
   viewRight: number,
   viewBottom: number,
-  bufferChunks: number
+  bufferChunks: number,
+  padX = 128,
+  padTop = 152,
+  padBottom = 244
 ): { minCx: number; maxCx: number; minCy: number; maxCy: number } {
-  // Expand vertically to account for elevation offsets (up to 12 tiers = 96px) & tall trees
-  const padX = 128;
-  const padTop = 152;
-  const padBottom = 244;
+  const vl = viewLeft - padX;
+  const vr = viewRight + padX;
+  const vt = viewTop - padTop;
+  const vb = viewBottom + padBottom + MAX_ELEV_OFFSET_PX;
 
-  const corners = [
-    screenToTile(viewLeft - padX, viewTop - padTop),
-    screenToTile(viewRight + padX, viewTop - padTop),
-    screenToTile(viewLeft - padX, viewBottom + padBottom),
-    screenToTile(viewRight + padX, viewBottom + padBottom),
-  ];
-
-  let minTx = Infinity;
-  let maxTx = -Infinity;
-  let minTy = Infinity;
-  let maxTy = -Infinity;
-
-  for (const c of corners) {
-    if (c.tileX < minTx) minTx = c.tileX;
-    if (c.tileX > maxTx) maxTx = c.tileX;
-    if (c.tileY < minTy) minTy = c.tileY;
-    if (c.tileY > maxTy) maxTy = c.tileY;
-  }
+  const minTx = (vl / TILE_HALF_W + vt / TILE_HALF_H) * 0.5;
+  const maxTx = (vr / TILE_HALF_W + vb / TILE_HALF_H) * 0.5;
+  const minTy = (vt / TILE_HALF_H - vr / TILE_HALF_W) * 0.5;
+  const maxTy = (vb / TILE_HALF_H - vl / TILE_HALF_W) * 0.5;
 
   return {
     minCx: Math.max(0, Math.floor(minTx / CHUNK_SIZE) - bufferChunks),

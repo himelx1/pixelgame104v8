@@ -182,8 +182,9 @@ interface V6TreeCandidate {
 }
 
 // V8 Compact Poisson spacing tables (scaled per species footprint & density tier)
-const DENSITY_TREE_PROB = [0.015, 0.10, 0.24, 0.44, 0.68, 0.86, 0.96] as const;
-const DENSITY_MIN_DIST = [3.1, 2.55, 2.05, 1.72, 1.46, 1.26, 1.12] as const;
+// Balanced for lush close woodland/jungle clusters without excessive overlapping sprite bloat
+const DENSITY_TREE_PROB = [0.015, 0.09, 0.21, 0.37, 0.56, 0.72, 0.84] as const;
+const DENSITY_MIN_DIST = [3.2, 2.65, 2.2, 1.88, 1.64, 1.44, 1.28] as const;
 
 function evalV6TreeCandidate(
   world: WorldData,

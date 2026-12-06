@@ -143,8 +143,21 @@ export class WildlifeManager {
     }
   }
 
-  public syncLoadedChunks(loadedChunkKeys: Iterable<{ key: string; cx: number; cy: number }>): void {
-    const wanted = new Set<string>();
+  private lastSyncedChunkRev = -1;
+  private readonly wantedChunkScratch = new Set<string>();
+
+  public syncLoadedChunks(
+    loadedChunkKeys: Iterable<{ key: string; cx: number; cy: number }>,
+    chunkRevision?: number
+  ): void {
+    if (chunkRevision !== undefined && chunkRevision === this.lastSyncedChunkRev) {
+      return;
+    }
+    if (chunkRevision !== undefined) {
+      this.lastSyncedChunkRev = chunkRevision;
+    }
+    const wanted = this.wantedChunkScratch;
+    wanted.clear();
     for (const chunk of loadedChunkKeys) {
       wanted.add(chunk.key);
       if (!this.active.has(chunk.key)) {

@@ -101,10 +101,14 @@ const CornerMinimap: React.FC<{
   biome: string;
   exploredPct: number;
   onOpenMap: () => void;
-}> = ({ exploration, playerX, playerY, biome, exploredPct, onOpenMap }) => {
+}> = React.memo(({ exploration, playerX, playerY, biome, exploredPct, onOpenMap }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const imgDataRef = useRef<ImageData | null>(null);
   const radiusCells = 34; // 68 cells x 2 = 136x136 tiles view around player
   const revision = exploration?.getRevision() ?? 0;
+  const ratio = exploration?.ratio ?? 2;
+  const qCellX = Math.floor(playerX / ratio);
+  const qCellY = Math.floor(playerY / ratio);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -114,21 +118,23 @@ const CornerMinimap: React.FC<{
 
     const w = canvas.width;
     const h = canvas.height;
-    const img = ctx.createImageData(w, h);
-    const cellX = playerX / exploration.ratio;
-    const cellY = playerY / exploration.ratio;
+    let img = imgDataRef.current;
+    if (!img || img.width !== w || img.height !== h) {
+      img = ctx.createImageData(w, h);
+      imgDataRef.current = img;
+    }
     const span = radiusCells * 2;
     exploration.writeRegionImageData(
       img.data,
       w,
       h,
-      cellX - radiusCells,
-      cellY - radiusCells,
+      qCellX - radiusCells,
+      qCellY - radiusCells,
       span,
       span
     );
     ctx.putImageData(img, 0, 0);
-  }, [exploration, revision, playerX, playerY]);
+  }, [exploration, revision, qCellX, qCellY]);
 
   if (!exploration) return null;
 
@@ -177,7 +183,7 @@ const CornerMinimap: React.FC<{
       </div>
     </button>
   );
-};
+});
 
 const StatBarRow: React.FC<{
   icon: React.ReactNode;

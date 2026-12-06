@@ -59,6 +59,7 @@ import {
 import {
   computeGroundDepth,
   getVisibleChunkRange,
+  isChunkInViewRect,
   screenToTile,
   tileToScreen,
 } from '../math/Isometric';
@@ -449,6 +450,29 @@ export class EightScene extends Phaser.Scene {
   private lastWasDead = false;
   private craftCooldownUntil = 0;
   private debugOpen = false;
+  private pausedLightRendered = false;
+  private cachedPlayerHooks: Parameters<PlayerController['update']>[5] | null = null;
+  private static readonly STEP_SFX_MAP: Record<
+    SurfaceType,
+    | 'step_grass'
+    | 'step_sand'
+    | 'step_snow'
+    | 'step_stone'
+    | 'step_mud'
+    | 'step_ice'
+    | 'step_ash'
+    | 'step_water'
+  > = {
+    grass: 'step_grass',
+    sand: 'step_sand',
+    snow: 'step_snow',
+    stone: 'step_stone',
+    mud: 'step_mud',
+    ice: 'step_ice',
+    ash: 'step_ash',
+    shallow_water: 'step_water',
+    deep_water: 'step_water',
+  };
 
   constructor() {
     super({ key: 'EightScene' });
@@ -895,7 +919,8 @@ export class EightScene extends Phaser.Scene {
 
     this.syncPlayerVisuals();
 
-    // Synchronously bake visible chunks around spawn so frame 1 is complete
+    // Synchronously bake ONLY tight on-screen diamond chunks so frame 1 is complete & instant;
+    // the surrounding preload ring streams smoothly 1 chunk per frame right after.
     const cam = this.cameras.main;
     const wv = cam.worldView;
     const range = getVisibleChunkRange(
@@ -903,15 +928,23 @@ export class EightScene extends Phaser.Scene {
       wv.top,
       wv.right,
       wv.bottom,
-      WORLD_CONFIG.STREAMING.loadBufferChunks
+      0,
+      112,
+      140,
+      220
     );
     for (let cy = range.minCy; cy <= range.maxCy; cy++) {
       for (let cx = range.minCx; cx <= range.maxCx; cx++) {
-        this.chunkManager.loadChunkImmediate(cx, cy);
+        if (isChunkInViewRect(cx, cy, wv.left, wv.top, wv.right, wv.bottom, 112, 140, 220)) {
+          this.chunkManager.loadChunkImmediate(cx, cy, true);
+        }
       }
     }
 
-    this.wildlife.syncLoadedChunks(this.chunkManager.getLoadedChunksIterable());
+    this.wildlife.syncLoadedChunks(
+      this.chunkManager.getLoadedChunksIterable(),
+      this.chunkManager.getRevision()
+    );
 
     this.autoSaveTimer = 0;
     this.dirtySaveTimer = -1;
@@ -941,6 +974,7 @@ export class EightScene extends Phaser.Scene {
 
   public setPaused(next: boolean): void {
     this.paused = next;
+    this.pausedLightRendered = false;
     if (next) {
       clearSharedInputState(this.bridge.input);
       this.input.keyboard?.resetKeys();
@@ -1082,8 +1116,15 @@ export class EightScene extends Phaser.Scene {
   }
 
   public markSaveDirty(): void {
-    if (this.dirtySaveTimer < 0 || this.dirtySaveTimer > 1.2) {
-      this.dirtySaveTimer = 1.2;
+    if (this.dirtySaveTimer < 0 || this.dirtySaveTimer > 2.5) {
+      this.dirtySaveTimer = 2.5;
+    }
+  }
+
+  /** Lightweight debounce for continuous exploration fog-of-war reveals while walking */
+  private markExplorationDirty(): void {
+    if (this.dirtySaveTimer < 0) {
+      this.dirtySaveTimer = 10.0;
     }
   }
 
@@ -4525,8 +4566,9 @@ export class EightScene extends Phaser.Scene {
     if (!this.world || !this.chunkManager || !this.playerController) return;
 
     const updateStartMs = performance.now();
-    // V8 strict 50ms delta clamp prevents physics tunneling / speed bursts after tab resumes or lag spikes
-    const rawDt = Math.min(0.05, Math.max(0, deltaMs / 1000));
+    // Strict per-step 50ms clamp prevents tunneling; keep up to 100ms for smooth 2-substep movement on slow frames
+    const frameDtSec = Math.min(0.1, Math.max(0, deltaMs / 1000));
+    const rawDt = Math.min(0.05, frameDtSec);
     if (deltaMs > 0) {
       const clampedMs = Math.min(250, deltaMs);
       const instFps = Math.min(144, 1000 / Math.max(1, clampedMs));
@@ -4568,24 +4610,27 @@ export class EightScene extends Phaser.Scene {
       }
     }
 
-    // If paused, keep lightmap aligned & mute ambient smoothly without advancing simulation
+    // If paused, render lighting once on pause entry & mute ambient without burning GPU every frame
     if (this.paused) {
       this.ambientTimer += rawDt;
       if (this.ambientTimer >= 0.15) {
         this.ambientTimer = 0;
         audioManager.updateAmbience(audioManager.getLastMix(), 0.15, true);
       }
-      const pSt = this.playerController.state;
-      const pGx = clamp(Math.floor(pSt.tileX), 0, this.world.size - 1);
-      const pGy = clamp(Math.floor(pSt.tileY), 0, this.world.size - 1);
-      const pIdx = pGy * this.world.size + pGx;
-      const pausedSeason = this.seasonal.getSnapshot(this.clock.day, this.clock.minuteOfDay);
-      const pausedWeather = this.weather.sampleAtmosphere(
-        this.world.biome[pIdx] as BiomeId,
-        this.world.elevTier[pIdx],
-        pausedSeason
-      );
-      this.renderLightingOverlay(undefined, pausedWeather, pausedSeason);
+      if (!this.pausedLightRendered) {
+        this.pausedLightRendered = true;
+        const pSt = this.playerController.state;
+        const pGx = clamp(Math.floor(pSt.tileX), 0, this.world.size - 1);
+        const pGy = clamp(Math.floor(pSt.tileY), 0, this.world.size - 1);
+        const pIdx = pGy * this.world.size + pGx;
+        const pausedSeason = this.seasonal.getSnapshot(this.clock.day, this.clock.minuteOfDay);
+        const pausedWeather = this.weather.sampleAtmosphere(
+          this.world.biome[pIdx] as BiomeId,
+          this.world.elevTier[pIdx],
+          pausedSeason
+        );
+        this.renderLightingOverlay(undefined, pausedWeather, pausedSeason);
+      }
       return;
     }
 
@@ -4757,76 +4802,68 @@ export class EightScene extends Phaser.Scene {
       this.bridge.input.interactQueued = false;
     }
 
-    // 4. Advance decoupled V2-V5 player physics, road tiles, speed buffs, jumping & timed actions
+    // 4. Advance decoupled V2-V5 player physics using reusable hooks & safe anti-tunneling substepping
     const st = this.playerController.state;
-    this.playerController.update(ix, iy, wantsRun, wantsJump, rawDt, {
-      getNearbyProps: (tx, ty) => this.chunkManager!.getNearbyProps(tx, ty),
-      getEffectivePropRadius: (p) => this.chunkManager!.getEffectiveCollisionRadius(p),
-      getPlacedObjects: () => this.worldState.placedObjects.values(),
-      getFenceConnectionMask: (gx, gy) => this.worldState.getFenceConnectionMask(gx, gy),
-      getPlacedBuildings: () => this.worldState.placedBuildings.values(),
-      getTreasureChests: () => this.worldState.treasureChests.values(),
-      getPlacedTileSpeedMult: (gx, gy) => {
-        const pt = this.worldState.getPlacedTile(gx, gy);
-        return pt ? (getItemDef(pt.tileItemId)?.tileSpec?.speedMult ?? 1) : 1;
-      },
-      speedBoostMultiplier: this.spellEffects.getSpeedMultiplier(),
-      survival: this.survival,
-      onStep: (surface: SurfaceType, isRunning: boolean, parity: number) => {
-        const tier = this.playerController!.sampleTier(st.tileX, st.tileY);
-        this.effects?.spawnFootprint(st.tileX, st.tileY, tier, surface, isRunning, parity);
-        const sfxMap: Record<
-          SurfaceType,
-          | 'step_grass'
-          | 'step_sand'
-          | 'step_snow'
-          | 'step_stone'
-          | 'step_mud'
-          | 'step_ice'
-          | 'step_ash'
-          | 'step_water'
-        > = {
-          grass: 'step_grass',
-          sand: 'step_sand',
-          snow: 'step_snow',
-          stone: 'step_stone',
-          mud: 'step_mud',
-          ice: 'step_ice',
-          ash: 'step_ash',
-          shallow_water: 'step_water',
-          deep_water: 'step_water',
-        };
-        audioManager.play(sfxMap[surface], isRunning ? 1.0 : 0.72);
-      },
-      onSwimStroke: (tx, ty, tier) => {
-        this.effects?.spawnWaterRing(tx, ty, tier - 0.28, 1.05);
-        audioManager.play('swim', 0.85);
-      },
-      onJump: (surface) => {
-        const tier = this.playerController!.sampleTier(st.tileX, st.tileY);
-        this.effects?.spawnJumpOrLand(st.tileX, st.tileY, tier, surface, false);
-        audioManager.play('jump');
-      },
-      onLand: (surface) => {
-        const tier = this.playerController!.sampleTier(st.tileX, st.tileY);
-        this.effects?.spawnJumpOrLand(st.tileX, st.tileY, tier, surface, true);
-        audioManager.play(
-          surface === 'shallow_water' || surface === 'deep_water' ? 'land_water' : 'land'
-        );
-      },
-      onWaterEnter: (tx, ty, tier) => {
-        this.effects?.spawnWaterSplash(tx, ty, tier);
-        audioManager.play('water_enter');
-      },
-      onWaterExit: (tx, ty, tier) => {
-        this.effects?.spawnWaterRing(tx, ty, tier - 0.25, 1.15);
-        audioManager.play('water_exit');
-      },
-      onBlockedFeedback: (reason) => {
-        audioManager.play('blocked', 0.7);
-        this.bridge.onToast(reason, 'warn');
-      },
-    });
+    if (!this.cachedPlayerHooks) {
+      this.cachedPlayerHooks = {
+        getNearbyProps: (tx, ty) => this.chunkManager!.getNearbyProps(tx, ty),
+        getEffectivePropRadius: (p) => this.chunkManager!.getEffectiveCollisionRadius(p),
+        getPlacedObjects: () => this.worldState.placedObjects.values(),
+        getFenceConnectionMask: (gx, gy) => this.worldState.getFenceConnectionMask(gx, gy),
+        getPlacedBuildings: () => this.worldState.placedBuildings.values(),
+        getTreasureChests: () => this.worldState.treasureChests.values(),
+        getPlacedTileSpeedMult: (gx, gy) => {
+          const pt = this.worldState.getPlacedTile(gx, gy);
+          return pt ? (getItemDef(pt.tileItemId)?.tileSpec?.speedMult ?? 1) : 1;
+        },
+        speedBoostMultiplier: 1,
+        survival: this.survival,
+        onStep: (surface: SurfaceType, isRunning: boolean, parity: number) => {
+          const cur = this.playerController!.state;
+          const tier = this.playerController!.sampleTier(cur.tileX, cur.tileY);
+          this.effects?.spawnFootprint(cur.tileX, cur.tileY, tier, surface, isRunning, parity);
+          audioManager.play(EightScene.STEP_SFX_MAP[surface], isRunning ? 1.0 : 0.72);
+        },
+        onSwimStroke: (tx, ty, tier) => {
+          this.effects?.spawnWaterRing(tx, ty, tier - 0.28, 1.05);
+          audioManager.play('swim', 0.85);
+        },
+        onJump: (surface) => {
+          const cur = this.playerController!.state;
+          const tier = this.playerController!.sampleTier(cur.tileX, cur.tileY);
+          this.effects?.spawnJumpOrLand(cur.tileX, cur.tileY, tier, surface, false);
+          audioManager.play('jump');
+        },
+        onLand: (surface) => {
+          const cur = this.playerController!.state;
+          const tier = this.playerController!.sampleTier(cur.tileX, cur.tileY);
+          this.effects?.spawnJumpOrLand(cur.tileX, cur.tileY, tier, surface, true);
+          audioManager.play(
+            surface === 'shallow_water' || surface === 'deep_water' ? 'land_water' : 'land'
+          );
+        },
+        onWaterEnter: (tx, ty, tier) => {
+          this.effects?.spawnWaterSplash(tx, ty, tier);
+          audioManager.play('water_enter');
+        },
+        onWaterExit: (tx, ty, tier) => {
+          this.effects?.spawnWaterRing(tx, ty, tier - 0.25, 1.15);
+          audioManager.play('water_exit');
+        },
+        onBlockedFeedback: (reason) => {
+          audioManager.play('blocked', 0.7);
+          this.bridge.onToast(reason, 'warn');
+        },
+      };
+    }
+    this.cachedPlayerHooks.speedBoostMultiplier = this.spellEffects.getSpeedMultiplier();
+    if (frameDtSec > 0.05) {
+      const halfDt = frameDtSec * 0.5;
+      this.playerController.update(ix, iy, wantsRun, wantsJump, halfDt, this.cachedPlayerHooks);
+      this.playerController.update(ix, iy, wantsRun, false, halfDt, this.cachedPlayerHooks);
+    } else {
+      this.playerController.update(ix, iy, wantsRun, wantsJump, frameDtSec, this.cachedPlayerHooks);
+    }
 
     // If stamina dropped below 20%, automatically clear touch run toggle so player isn't spammed
     if (this.bridge.input.runToggle && !this.survival.canRun()) {
@@ -4926,8 +4963,8 @@ export class EightScene extends Phaser.Scene {
         this.markSaveDirty();
       }
       if (rev.revealedAny) {
-        this.hudDirty = true;
-        this.markSaveDirty();
+        // Let normal ~5.5 Hz HUD tick refresh minimap & debounce exploration-only saves to 10s
+        this.markExplorationDirty();
       }
     }
 
@@ -5057,30 +5094,25 @@ export class EightScene extends Phaser.Scene {
       cam.setZoom(this.targetZoom);
     }
 
-    // 10. Visible chunk streaming (preserved V1 performance optimization)
+    // 10. Exact isometric diamond chunk streaming & DisplayList frustum culling
     const wv = cam.worldView;
-    const range = getVisibleChunkRange(
+    const focusCx = Math.floor(st.tileX / this.world.chunkSize);
+    const focusCy = Math.floor(st.tileY / this.world.chunkSize);
+    this.chunkManager.updateStreamingForView(
       wv.left,
       wv.top,
       wv.right,
       wv.bottom,
-      WORLD_CONFIG.STREAMING.loadBufferChunks
-    );
-    const focusCx = Math.floor(st.tileX / this.world.chunkSize);
-    const focusCy = Math.floor(st.tileY / this.world.chunkSize);
-    this.chunkManager.updateStreaming(
-      range.minCx,
-      range.maxCx,
-      range.minCy,
-      range.maxCy,
       focusCx,
       focusCy,
-      WORLD_CONFIG.STREAMING.unloadBufferChunks,
       WORLD_CONFIG.STREAMING.maxChunkBakesPerFrame
     );
 
     // 10b. Living world wildlife, cat companion & weather/water/sway particles
-    this.wildlife?.syncLoadedChunks(this.chunkManager.getLoadedChunksIterable());
+    this.wildlife?.syncLoadedChunks(
+      this.chunkManager.getLoadedChunksIterable(),
+      this.chunkManager.getRevision()
+    );
     this.wildlife?.update(
       rawDt,
       st.tileX,
@@ -5301,12 +5333,13 @@ export class EightScene extends Phaser.Scene {
       if (i < hits.length) {
         const h = hits[i];
         const sp = tileToScreen(h.tileX, h.tileY, h.elevTier);
+        const nextDepth = computeGroundDepth(h.tileX, h.tileY, 2.5);
         m.setPosition(Math.round(sp.x), Math.round(sp.y - 6))
           .setTint(h.tint)
           .setScale(pulse)
           .setAlpha(0.75)
-          .setDepth(computeGroundDepth(h.tileX, h.tileY, 2.5))
           .setVisible(true);
+        if (Math.abs(m.depth - nextDepth) > 0.08) m.setDepth(nextDepth);
       } else {
         m.setVisible(false);
       }
@@ -5538,12 +5571,15 @@ export class EightScene extends Phaser.Scene {
     const t = this.currentTarget;
     const sp = tileToScreen(t.tileX, t.tileY, t.elevTier);
     const pulse = 0.94 + Math.sin(this.glowPulseTime * 5.2) * 0.06;
+    const nextRetDepth = -40000 + computeGroundDepth(t.tileX, t.tileY) * 0.01;
     this.targetReticle
       .setPosition(Math.round(sp.x), Math.round(sp.y))
       .setScale(pulse)
       .setAlpha(0.85)
-      .setDepth(-40000 + computeGroundDepth(t.tileX, t.tileY) * 0.01)
       .setVisible(true);
+    if (Math.abs(this.targetReticle.depth - nextRetDepth) > 0.08) {
+      this.targetReticle.setDepth(nextRetDepth);
+    }
   }
 
   private syncPlacementGhost(playerMoved: boolean): void {
@@ -5660,17 +5696,22 @@ export class EightScene extends Phaser.Scene {
       : 1.0;
     const shadowAlpha = st.isSwimming ? 0.15 : st.inShallowWater ? 0.35 : st.isSleeping ? 0 : 1.0;
 
+    const nextShDepth = -50000 + computeGroundDepth(st.tileX, st.tileY) * 0.01;
     this.playerShadow
       .setPosition(rx + 4, ry + 2)
       .setScale(shadowScale)
-      .setAlpha(shadowAlpha)
-      .setDepth(-50000 + computeGroundDepth(st.tileX, st.tileY) * 0.01);
+      .setAlpha(shadowAlpha);
+    if (Math.abs(this.playerShadow.depth - nextShDepth) > 0.08) {
+      this.playerShadow.setDepth(nextShDepth);
+    }
 
     const waterSink = st.isSwimming ? 6 : st.inShallowWater ? 2 : 0;
     const depthBias = st.isSleeping ? 0.8 : 0.25;
-    this.playerSprite
-      .setPosition(rx, ry + waterSink - st.jumpHeightPx)
-      .setDepth(computeGroundDepth(st.tileX, st.tileY, depthBias));
+    const nextPlDepth = computeGroundDepth(st.tileX, st.tileY, depthBias);
+    this.playerSprite.setPosition(rx, ry + waterSink - st.jumpHeightPx);
+    if (Math.abs(this.playerSprite.depth - nextPlDepth) > 0.08) {
+      this.playerSprite.setDepth(nextPlDepth);
+    }
 
     const equipped = this.inventory.getEquippedTool();
     const toolVisual: HeldToolVisual =
